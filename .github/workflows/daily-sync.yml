@@ -1,0 +1,96 @@
+name: Daily Knowledge Sync
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: Optional max number of articles to scrape and sync
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-knowledge-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies and run tests
+        run: |
+          pip install --no-cache-dir -r requirements.txt
+          python -m unittest discover -s tests -v
+
+      - name: Build Docker image
+        run: docker build -t daily-knowledge-sync:latest .
+
+      - name: Run daily delta sync container
+        env:
+          API_KEY: ${{ secrets.GEMINI_API_KEY || secrets.API_KEY }}
+          GEMINI_STORE_NAME: ${{ vars.GEMINI_STORE_NAME }}
+          GEMINI_STORE_DISPLAY_NAME: ${{ vars.GEMINI_STORE_DISPLAY_NAME || 'support-knowledge-base' }}
+          SCRAPE_LIMIT: ${{ github.event.inputs.limit }}
+        run: |
+          mkdir -p artifacts
+          chmod 777 artifacts
+          docker run --rm \
+            -e API_KEY \
+            -e GEMINI_STORE_NAME \
+            -e GEMINI_STORE_DISPLAY_NAME \
+            -e SCRAPE_LIMIT \
+            -v "${{ github.workspace }}/artifacts:/app/artifacts" \
+            daily-knowledge-sync:latest main.py --report-path /app/artifacts/last_run.json
+
+      - name: Publish run summary
+        if: always()
+        run: |
+          if [ -f artifacts/last_run.json ]; then
+            python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          from pathlib import Path
+
+          report = json.loads(Path("artifacts/last_run.json").read_text(encoding="utf-8"))
+          print("## Daily Knowledge Sync Report\n")
+          print("| Metric | Value |")
+          print("| --- | --- |")
+          for key in (
+              "run_at_utc",
+              "store_name",
+              "fetched",
+              "added",
+              "updated",
+              "skipped",
+              "failed",
+              "embedded_files",
+              "embedded_chunks",
+              "total_store_documents",
+              "total_store_chunks",
+          ):
+              print(f"| `{key}` | `{report.get(key)}` |")
+          PY
+          fi
+
+      - name: Upload last run artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: daily-sync-report
+          path: artifacts/last_run.json
+          if-no-files-found: warn
+          retention-days: 30
