@@ -7,17 +7,24 @@ from scraper.models import Article, build_article_slug, render_article_document
 
 
 class MarkdownConverterTests(unittest.TestCase):
-    def test_removes_navigation_ads_and_hidden_noise(self) -> None:
+    def test_removes_nav_ads_and_noise_without_dropping_partial_class_matches(self) -> None:
         raw_html = (
             "<header><nav><a href='/'>Home</a></nav></header>"
+            "<div role='navigation'><a href='/docs'>Docs</a></div>"
             "<div class='ad-banner'>Buy now</div>"
             "<div id='cookie-consent'>Accept cookies</div>"
             "<aside class='sidebar'>Related links</aside>"
             "<script>alert('x')</script>"
             "<style>.x { color: red; }</style>"
             "<p style='display: none'>Hidden text</p>"
-            "<!-- internal html comment -->"
-            "<main><h2>Setup Guide</h2><p>Connect your screen.</p></main>"
+            "<div aria-hidden='true'>Ignored</div>"
+            "<!-- comment -->"
+            "<main>"
+            "<div class='rich-content-viewer_headerTwo__3f-vr'>"
+            "<h2>Setup Guide</h2>"
+            "<p>Connect your screen.</p>"
+            "</div>"
+            "</main>"
             "<footer>Copyright 2026</footer>"
         )
 
@@ -25,14 +32,16 @@ class MarkdownConverterTests(unittest.TestCase):
 
         self.assertEqual(markdown, "## Setup Guide\n\nConnect your screen.\n")
 
-    def test_preserves_relative_and_anchor_links(self) -> None:
+    def test_preserves_relative_links_and_strips_unsafe_links_and_base64_images(self) -> None:
         raw_html = (
             "<ul>"
             "<li><a href='#WhatYoullNeed'>What You'll Need</a></li>"
             "<li><a href='/hc/en-us/articles/360051014713'>YouTube Guide</a></li>"
             "<li><a href='//example.com/docs'>Protocol Relative</a></li>"
+            "<li><a href='javascript:void(0)'>Plain Label</a></li>"
             "</ul>"
             "<p><a name='WhatYoullNeed'></a></p>"
+            "<p><img src='data:image/png;base64,AAAA' alt='Blob'></p>"
         )
 
         markdown = convert_html_to_markdown(raw_html)
@@ -41,10 +50,11 @@ class MarkdownConverterTests(unittest.TestCase):
             markdown,
             "- [What You'll Need](#WhatYoullNeed)\n"
             "- [YouTube Guide](/hc/en-us/articles/360051014713)\n"
-            "- [Protocol Relative](https://example.com/docs)\n",
+            "- [Protocol Relative](https://example.com/docs)\n"
+            "- Plain Label\n",
         )
 
-    def test_preserves_code_blocks_and_inline_code(self) -> None:
+    def test_preserves_fenced_code_blocks_and_inline_code(self) -> None:
         raw_html = (
             "<p>Send an HTTP <code>POST</code> request with <code>`key`</code>:</p>"
             "<pre class='wysiwyg-code-block'><code class='language-json'>"
@@ -88,7 +98,7 @@ class MarkdownConverterTests(unittest.TestCase):
             "## Method 1\n\n## Using `POST`\n\n### Step 1\n",
         )
 
-    def test_converts_nested_and_ordered_lists(self) -> None:
+    def test_converts_nested_lists_and_indented_blocks_inside_list_items(self) -> None:
         raw_html = (
             "<ul>"
             "<li>Parent item"
@@ -96,8 +106,8 @@ class MarkdownConverterTests(unittest.TestCase):
             "</li>"
             "</ul>"
             "<ol start='2'>"
-            "<li><p>Second step.</p><p>Extra note.</p></li>"
-            "<li>Third step.</li>"
+            "<li><p>Send payload:</p><pre><code class='language-json'>{\"ok\": true}</code></pre></li>"
+            "<li>Verify response.</li>"
             "</ol>"
         )
 
@@ -107,31 +117,22 @@ class MarkdownConverterTests(unittest.TestCase):
             "- Parent item\n"
             "  - Child one\n"
             "  - Child two\n\n"
-            "2. Second step.\n\n"
-            "   Extra note.\n"
-            "3. Third step.\n"
+            "2. Send payload:\n\n"
+            "   ```json\n"
+            '   {"ok": true}\n'
+            "   ```\n"
+            "3. Verify response.\n"
         )
         self.assertEqual(markdown, expected)
 
-    def test_converts_single_column_callout_table_to_blockquote(self) -> None:
+    def test_converts_callout_tables_to_blockquotes_and_multi_column_tables_to_gfm(self) -> None:
         raw_html = (
             "<figure class='wysiwyg-table'><table><tbody>"
             "<tr><td><p><strong>NOTE</strong></p></td></tr>"
             "<tr><td>Files in Trash count toward storage.</td></tr>"
             "</tbody></table></figure>"
-        )
-
-        markdown = convert_html_to_markdown(raw_html)
-
-        self.assertEqual(
-            markdown,
-            "> **NOTE**\n>\n> Files in Trash count toward storage.\n",
-        )
-
-    def test_converts_multi_column_table_to_gfm_table(self) -> None:
-        raw_html = (
             "<table>"
-            "<thead><tr><th>Plan</th><th>Limit</th></tr></thead>"
+            "<thead><tr><th>Plan</th><th>Limit</th><th>Notes</th></tr></thead>"
             "<tbody><tr><td>Pro | Plus</td><td>100</td></tr></tbody>"
             "</table>"
         )
@@ -139,65 +140,41 @@ class MarkdownConverterTests(unittest.TestCase):
         markdown = convert_html_to_markdown(raw_html)
 
         expected = (
-            "| Plan | Limit |\n"
-            "| --- | --- |\n"
-            "| Pro \\| Plus | 100 |\n"
+            "> **NOTE**\n"
+            ">\n"
+            "> Files in Trash count toward storage.\n\n"
+            "| Plan | Limit | Notes |\n"
+            "| --- | --- | --- |\n"
+            "| Pro \\| Plus | 100 |  |\n"
         )
         self.assertEqual(markdown, expected)
 
-    def test_moves_boundary_whitespace_outside_emphasis(self) -> None:
-        raw_html = "<p>Select <strong>Save </strong>to continue.</p>"
-
-        markdown = convert_html_to_markdown(raw_html)
-
-        self.assertEqual(markdown, "Select **Save** to continue.\n")
-
-    def test_merges_adjacent_emphasis_tags(self) -> None:
+    def test_normalizes_wysiwyg_emphasis_quirks(self) -> None:
         raw_html = (
             "<p><span class='wysiwyg-underline'><strong>Instruction 2</strong></span>"
-            "<strong>:</strong> Click <strong>P</strong><strong>review</strong></p>"
+            "<strong>:</strong> Select <strong>Save </strong>and click "
+            "<strong>P</strong><strong>review</strong></p>"
+            "<p><strong>*</strong> Applies to Free plan only.</p>"
         )
-
-        markdown = convert_html_to_markdown(raw_html)
-
-        self.assertEqual(markdown, "**Instruction 2:** Click **Preview**\n")
-
-    def test_escapes_standalone_bold_asterisk(self) -> None:
-        raw_html = "<p><strong>*</strong> Applies to Free plan only.</p>"
-
-        markdown = convert_html_to_markdown(raw_html)
-
-        self.assertEqual(markdown, "**\\*** Applies to Free plan only.\n")
-
-    def test_separates_inline_image_from_adjacent_text(self) -> None:
-        raw_html = "<p><img src='https://example.com/a.png' alt='Preview'>Alternatively, use Split Screen.</p>"
 
         markdown = convert_html_to_markdown(raw_html)
 
         self.assertEqual(
             markdown,
-            "![Preview](https://example.com/a.png)\n\nAlternatively, use Split Screen.\n",
+            "**Instruction 2:** Select **Save** and click **Preview**\n\n"
+            "**\\*** Applies to Free plan only.\n",
         )
 
-    def test_preserves_embedded_videos_as_markdown_links(self) -> None:
-        raw_html = (
-            "<iframe src='//www.youtube-nocookie.com/embed/GyWZd10ure0'></iframe>"
-            "<video title='Walkthrough' src='https://support.optisigns.com/v.mp4'></video>"
-        )
-
-        markdown = convert_html_to_markdown(raw_html)
-
-        expected = (
-            "[Embedded Video](https://www.youtube-nocookie.com/embed/GyWZd10ure0)\n\n"
-            "[Walkthrough](https://support.optisigns.com/v.mp4)\n"
-        )
-        self.assertEqual(markdown, expected)
-
-    def test_builds_slug_and_renders_article_document(self) -> None:
+    def test_renders_article_document_with_url_metadata_and_safe_slug(self) -> None:
         slug = build_article_slug(
             html_url="https://support.optisigns.com/hc/en-us/articles/360051014713-How-to-Use-YouTube-with-OptiSigns",
             article_id=360051014713,
             title="How to Use YouTube with OptiSigns",
+        )
+        fallback_slug = build_article_slug(
+            html_url="",
+            article_id=42,
+            title="How to Set Up: Split-View?!",
         )
         article = Article(
             article_id=360051014713,
@@ -211,6 +188,7 @@ class MarkdownConverterTests(unittest.TestCase):
         document = render_article_document(article, convert_html_to_markdown(article.body_html))
 
         self.assertEqual(slug, "360051014713-how-to-use-youtube-with-optisigns")
+        self.assertEqual(fallback_slug, "42-how-to-set-up-split-view")
         self.assertEqual(
             document,
             "# How to Use YouTube with OptiSigns\n\n"

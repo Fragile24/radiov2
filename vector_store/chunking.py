@@ -9,6 +9,7 @@ import re
 
 DEFAULT_MAX_TOKENS_PER_CHUNK = 400
 DEFAULT_MAX_OVERLAP_TOKENS = 80
+GEMINI_MAX_TOKENS_PER_CHUNK = 512
 ARTICLE_URL_PATTERN = re.compile(r"^Article URL:\s*(.+)$", re.MULTILINE)
 LAST_UPDATED_PATTERN = re.compile(r"^Last Updated:\s*(.+)$", re.MULTILINE)
 HEADING_TITLE_PATTERN = re.compile(r"^#\s+(.+)$", re.MULTILINE)
@@ -22,6 +23,10 @@ class ChunkingPolicy:
     def __post_init__(self) -> None:
         if self.max_tokens_per_chunk <= 0:
             raise ValueError("max_tokens_per_chunk must be positive")
+        if self.max_tokens_per_chunk > GEMINI_MAX_TOKENS_PER_CHUNK:
+            raise ValueError(
+                f"max_tokens_per_chunk cannot exceed {GEMINI_MAX_TOKENS_PER_CHUNK}"
+            )
         if self.max_overlap_tokens < 0:
             raise ValueError("max_overlap_tokens cannot be negative")
         if self.max_overlap_tokens >= self.max_tokens_per_chunk:
