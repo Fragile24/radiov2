@@ -15,6 +15,7 @@ from vector_store.assistant import (
 
 
 DEFAULT_SANITY_CHECK_QUESTION = "How do I add a YouTube video?"
+MAX_PRINTED_CITATIONS = 3
 
 
 def parse_arguments() -> argparse.Namespace:
@@ -52,12 +53,15 @@ def parse_arguments() -> argparse.Namespace:
 
 def print_reply(reply: AssistantReply) -> None:
     print(reply.answer_text)
-    if reply.citations:
-        print("\nGrounded Sources:")
-        for citation in reply.citations:
-            label = citation.article_url or citation.source or citation.file_name
-            if label:
-                print(f"- {label}")
+    citation_labels = [
+        citation.article_url or citation.source or citation.file_name
+        for citation in reply.citations
+    ]
+    unique_labels = [label for label in citation_labels if label][:MAX_PRINTED_CITATIONS]
+    if unique_labels:
+        print()
+        for label in unique_labels:
+            print(f"Article URL: {label}")
 
 
 def run_interactive_session(assistant: GeminiSupportAssistant) -> int:
