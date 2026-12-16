@@ -2,10 +2,13 @@ from __future__ import annotations
 
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
 
 from google.genai import errors, types
+
+from vector_store.assistant import Citation, extract_assistant_reply
 
 from vector_store.chunking import (
     ChunkingPolicy,
@@ -297,6 +300,53 @@ class VectorStoreTests(unittest.TestCase):
 
         self.assertEqual(mock_client.file_search_stores.get.call_count, 1)
         mock_sleep.assert_not_called()
+
+    def test_extracts_answer_text_and_deduplicates_file_citations(self) -> None:
+        youtube_url = "https://support.optisigns.com/hc/en-us/articles/360051014713-How-to-Use-YouTube-with-OptiSigns"
+        first_chunk_citation = SimpleNamespace(
+            type="file_citation",
+            source="Chunk 1 snippet",
+            file_name="fileSearchStores/s1/documents/d1",
+            custom_metadata={"article_url": youtube_url},
+        )
+        second_chunk_citation = SimpleNamespace(
+            type="file_citation",
+            source="Chunk 2 snippet",
+            file_name="fileSearchStores/s1/documents/d1",
+            custom_metadata={"article_url": youtube_url},
+        )
+        interaction = SimpleNamespace(
+            id="int-123",
+            output_text="fallback",
+            steps=[
+                SimpleNamespace(type="file_search_call", content=[]),
+                SimpleNamespace(
+                    type="model_output",
+                    content=[
+                        SimpleNamespace(
+                            type="text",
+                            text="- Open Files/Assets -> Apps -> YouTube.",
+                            annotations=[first_chunk_citation, second_chunk_citation],
+                        )
+                    ],
+                ),
+            ],
+        )
+
+        reply = extract_assistant_reply(interaction)
+
+        self.assertEqual(reply.interaction_id, "int-123")
+        self.assertEqual(reply.answer_text, "- Open Files/Assets -> Apps -> YouTube.")
+        self.assertEqual(
+            reply.citations,
+            (
+                Citation(
+                    source="Chunk 1 snippet",
+                    file_name="fileSearchStores/s1/documents/d1",
+                    article_url=youtube_url,
+                ),
+            ),
+        )
 
 
 if __name__ == "__main__":

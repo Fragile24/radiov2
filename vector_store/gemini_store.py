@@ -78,9 +78,9 @@ class GeminiFileSearchStore:
             )
             return self._to_snapshot(store)
 
-        existing = self._find_store_by_display_name(display_name)
+        existing = self.find_store_by_display_name(display_name)
         if existing is not None:
-            return self._to_snapshot(existing)
+            return existing
 
         created = self._with_retry(
             lambda: self.client.file_search_stores.create(
@@ -144,14 +144,14 @@ class GeminiFileSearchStore:
             )
         )
 
-    def _find_store_by_display_name(
+    def find_store_by_display_name(
         self,
         display_name: str,
-    ) -> types.FileSearchStore | None:
+    ) -> StoreSnapshot | None:
         stores = self._with_retry(lambda: list(self.client.file_search_stores.list()))
         for store in stores:
             if (store.display_name or "").strip() == display_name:
-                return store
+                return self._to_snapshot(store)
         return None
 
     def _poll_operation(

@@ -1,3 +1,9 @@
+from vector_store.assistant import (
+    AssistantReply,
+    Citation,
+    GeminiSupportAssistant,
+    OPTIBOT_SYSTEM_PROMPT,
+)
 from vector_store.chunking import (
     ChunkingPolicy,
     LocalMarkdownArticle,
@@ -22,9 +28,13 @@ from vector_store.uploader import (
 __all__ = [
     "ArticleSyncOutcome",
     "ArticleSyncPlan",
+    "AssistantReply",
     "ChunkingPolicy",
+    "Citation",
     "GeminiFileSearchStore",
+    "GeminiSupportAssistant",
     "LocalMarkdownArticle",
+    "OPTIBOT_SYSTEM_PROMPT",
     "OperationState",
     "RemoteDocument",
     "RetryAction",
