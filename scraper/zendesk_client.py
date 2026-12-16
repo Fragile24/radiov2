@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from dataclasses import dataclass
+from enum import Enum
+from itertools import islice
 from types import TracebackType
 
 import requests
@@ -16,6 +19,23 @@ DEFAULT_PER_PAGE = 100
 DEFAULT_TIMEOUT_SECONDS = 30
 RETRYABLE_STATUS_CODES = (429, 500, 502, 503, 504)
 USER_AGENT = "OptiSignsKnowledgeScraper/1.0"
+
+
+class PaginationState(Enum):
+    FETCHING = "fetching"
+    EXHAUSTED = "exhausted"
+
+
+@dataclass(frozen=True)
+class PageCursor:
+    state: PaginationState
+    next_url: str | None
+
+    @classmethod
+    def from_url(cls, url: str | None) -> PageCursor:
+        if url:
+            return cls(state=PaginationState.FETCHING, next_url=url)
+        return cls(state=PaginationState.EXHAUSTED, next_url=None)
 
 
 class ZendeskClient:
@@ -47,26 +67,30 @@ class ZendeskClient:
         self.session.close()
 
     def iter_published_articles(self, limit: int | None = None) -> Iterator[Article]:
-        next_page_url: str | None = (
-            f"{self.base_url}/api/v2/help_center/{self.locale}/articles.json"
-            f"?per_page={self.per_page}"
+        published_articles = (
+            article
+            for payload in self._iter_pages()
+            for raw_article in payload.get("articles", [])
+            if (article := self._parse_article(raw_article)) is not None
         )
-        yielded_count = 0
-
-        while next_page_url:
-            payload = self._fetch_json(next_page_url)
-            for raw_article in payload.get("articles", []):
-                article = self._parse_article(raw_article)
-                if article is None:
-                    continue
-                yield article
-                yielded_count += 1
-                if limit is not None and yielded_count >= limit:
-                    return
-            next_page_url = payload.get("next_page")
+        if limit is None:
+            return published_articles
+        return islice(published_articles, limit)
 
     def fetch_published_articles(self, limit: int | None = None) -> list[Article]:
         return list(self.iter_published_articles(limit=limit))
+
+    def _iter_pages(self) -> Iterator[dict]:
+        initial_url = (
+            f"{self.base_url}/api/v2/help_center/{self.locale}/articles.json"
+            f"?per_page={self.per_page}"
+        )
+        cursor = PageCursor.from_url(initial_url)
+
+        while cursor.state is PaginationState.FETCHING and cursor.next_url is not None:
+            payload = self._fetch_json(cursor.next_url)
+            yield payload
+            cursor = PageCursor.from_url(payload.get("next_page"))
 
     def _create_session(self) -> requests.Session:
         session = requests.Session()

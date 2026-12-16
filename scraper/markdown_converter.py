@@ -1,10 +1,35 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
+from enum import Enum
 import re
 
 from bs4 import NavigableString, PageElement, Tag
 
 from scraper.html_cleaner import parse_and_clean_html
+
+
+class SegmentKind(Enum):
+    INLINE_RUN = "inline_run"
+    BLOCK = "block"
+    NESTED_LIST = "nested_list"
+
+
+class InlineTokenKind(Enum):
+    IMAGE = "image"
+    TEXT = "text"
+
+
+@dataclass(frozen=True)
+class RenderedSegment:
+    kind: SegmentKind
+    content: str
+
+
+@dataclass(frozen=True)
+class InlineToken:
+    kind: InlineTokenKind
+    text: str
 
 
 BLOCK_TAGS = frozenset(
@@ -67,29 +92,54 @@ def convert_html_to_markdown(raw_html: str) -> str:
 
 
 def convert_children_to_blocks(container: Tag) -> list[str]:
-    blocks: list[str] = []
-    inline_buffer: list[PageElement] = []
+    return [segment.content for segment in render_container_segments(container)]
+
+
+def render_container_segments(container: Tag) -> list[RenderedSegment]:
+    segments: list[RenderedSegment] = []
+    pending_inline: list[PageElement] = []
 
     for child in container.children:
-        if isinstance(child, Tag) and (child.name or "").lower() in BLOCK_TAGS:
-            flush_inline_buffer(inline_buffer, blocks)
-            converted = convert_block_element(child)
-            if converted:
-                blocks.append(converted)
-        else:
-            inline_buffer.append(child)
+        if not isinstance(child, Tag):
+            pending_inline.append(child)
+            continue
+        block_kind = classify_block_tag(child)
+        if block_kind is None:
+            pending_inline.append(child)
+            continue
 
-    flush_inline_buffer(inline_buffer, blocks)
-    return blocks
+        inline_segment = flush_inline_nodes(pending_inline)
+        if inline_segment is not None:
+            segments.append(inline_segment)
+
+        converted = convert_block_element(child)
+        if converted:
+            segments.append(RenderedSegment(kind=block_kind, content=converted))
+
+    trailing_inline = flush_inline_nodes(pending_inline)
+    if trailing_inline is not None:
+        segments.append(trailing_inline)
+
+    return segments
 
 
-def flush_inline_buffer(inline_buffer: list[PageElement], blocks: list[str]) -> None:
-    if not inline_buffer:
-        return
-    rendered = render_inline_sequence(inline_buffer).strip()
-    inline_buffer.clear()
-    if rendered:
-        blocks.append(rendered)
+def classify_block_tag(tag: Tag) -> SegmentKind | None:
+    tag_name = (tag.name or "").lower()
+    if tag_name in ("ul", "ol"):
+        return SegmentKind.NESTED_LIST
+    if tag_name in BLOCK_TAGS:
+        return SegmentKind.BLOCK
+    return None
+
+
+def flush_inline_nodes(pending_inline: list[PageElement]) -> RenderedSegment | None:
+    if not pending_inline:
+        return None
+    rendered = render_inline_sequence(pending_inline).strip()
+    pending_inline.clear()
+    if not rendered:
+        return None
+    return RenderedSegment(kind=SegmentKind.INLINE_RUN, content=rendered)
 
 
 def convert_block_element(tag: Tag) -> str:
@@ -214,51 +264,24 @@ def parse_list_start(list_tag: Tag) -> int:
 
 
 def convert_list_item(item: Tag, marker: str) -> str:
-    segments: list[tuple[bool, str]] = []
-    inline_buffer: list[PageElement] = []
-
-    for child in item.children:
-        if isinstance(child, Tag) and (child.name or "").lower() in BLOCK_TAGS:
-            flush_list_inline_buffer(inline_buffer, segments)
-            tag_name = (child.name or "").lower()
-            converted = convert_block_element(child)
-            if converted:
-                segments.append((tag_name in ("ul", "ol"), converted))
-        else:
-            inline_buffer.append(child)
-
-    flush_list_inline_buffer(inline_buffer, segments)
-
+    segments = render_container_segments(item)
     if not segments:
         return ""
 
     indent = " " * len(marker)
-    _, first_content = segments[0]
-    first_lines = first_content.split("\n")
+    first_lines = segments[0].content.split("\n")
     output_parts = [
         marker + first_lines[0],
         *(indent + line if line else "" for line in first_lines[1:]),
     ]
     result = "\n".join(output_parts)
 
-    for is_nested_list, content in segments[1:]:
-        indented_block = indent_block(content, indent)
-        separator = "\n" if is_nested_list else "\n\n"
+    for segment in segments[1:]:
+        indented_block = indent_block(segment.content, indent)
+        separator = "\n" if segment.kind is SegmentKind.NESTED_LIST else "\n\n"
         result = f"{result}{separator}{indented_block}"
 
     return result
-
-
-def flush_list_inline_buffer(
-    inline_buffer: list[PageElement],
-    segments: list[tuple[bool, str]],
-) -> None:
-    if not inline_buffer:
-        return
-    rendered = render_inline_sequence(inline_buffer).strip()
-    inline_buffer.clear()
-    if rendered:
-        segments.append((False, rendered))
 
 
 def indent_block(text: str, indent: str) -> str:
@@ -377,28 +400,44 @@ def render_inline_sequence(
     nodes: list[PageElement],
     strip_emphasis: bool = False,
 ) -> str:
-    rendered_parts: list[tuple[bool, str]] = []
+    tokens: list[InlineToken] = []
     for node in nodes:
-        is_image = isinstance(node, Tag) and (node.name or "").lower() == "img"
         rendered = render_inline_node(node, strip_emphasis=strip_emphasis)
-        if rendered:
-            rendered_parts.append((is_image, rendered))
+        if not rendered:
+            continue
+        kind = (
+            InlineTokenKind.IMAGE
+            if isinstance(node, Tag) and (node.name or "").lower() == "img"
+            else InlineTokenKind.TEXT
+        )
+        tokens.append(InlineToken(kind=kind, text=rendered))
 
     combined_chunks: list[str] = []
-    for index, (is_image, chunk) in enumerate(rendered_parts):
-        if index > 0:
-            previous_is_image, previous_chunk = rendered_parts[index - 1]
-            if previous_is_image and chunk[:1].isalnum():
-                combined_chunks.append("\n\n")
-            elif is_image and previous_chunk[-1:].isalnum():
-                combined_chunks.append("\n\n")
-        combined_chunks.append(chunk)
+    previous_token: InlineToken | None = None
+    for token in tokens:
+        if previous_token is not None and needs_image_boundary_break(previous_token, token):
+            combined_chunks.append("\n\n")
+        combined_chunks.append(token.text)
+        previous_token = token
 
     joined = "".join(combined_chunks)
     cleaned_lines = [
         HORIZONTAL_WHITESPACE.sub(" ", line) for line in joined.split("\n")
     ]
     return "\n".join(cleaned_lines)
+
+
+def needs_image_boundary_break(
+    previous: InlineToken,
+    current: InlineToken,
+) -> bool:
+    match (previous.kind, current.kind):
+        case (InlineTokenKind.IMAGE, InlineTokenKind.TEXT):
+            return current.text[:1].isalnum()
+        case (InlineTokenKind.TEXT, InlineTokenKind.IMAGE):
+            return previous.text[-1:].isalnum()
+        case _:
+            return False
 
 
 def render_inline_node(node: PageElement, strip_emphasis: bool = False) -> str:

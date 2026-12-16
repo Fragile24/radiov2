@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
+from enum import Enum
 import logging
 from pathlib import Path
 from typing import Protocol
@@ -17,6 +18,15 @@ from vector_store.gemini_store import RemoteDocument, StoreSnapshot
 logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_WORKERS = 4
+
+
+class SyncState(Enum):
+    SKIPPED = "skipped"
+    PENDING_ADD = "pending_add"
+    PENDING_UPDATE = "pending_update"
+    ADDED = "added"
+    UPDATED = "updated"
+    FAILED = "failed"
 
 
 class VectorStoreBackend(Protocol):
@@ -44,6 +54,21 @@ class VectorStoreBackend(Protocol):
 
 
 @dataclass(frozen=True)
+class ArticleSyncPlan:
+    article: LocalMarkdownArticle
+    state: SyncState
+    stale_documents: tuple[RemoteDocument, ...]
+
+
+@dataclass(frozen=True)
+class ArticleSyncOutcome:
+    state: SyncState
+    slug: str
+    chunks: int
+    error_message: str | None = None
+
+
+@dataclass(frozen=True)
 class SyncSummary:
     store_name: str
     store_display_name: str
@@ -58,12 +83,27 @@ class SyncSummary:
     total_store_chunks: int
 
 
-@dataclass(frozen=True)
-class ArticleSyncOutcome:
-    action: str
-    slug: str
-    chunks: int
-    error_message: str | None = None
+def plan_article_sync(
+    article: LocalMarkdownArticle,
+    remote_docs: list[RemoteDocument],
+) -> ArticleSyncPlan:
+    if not remote_docs:
+        return ArticleSyncPlan(
+            article=article,
+            state=SyncState.PENDING_ADD,
+            stale_documents=(),
+        )
+    if len(remote_docs) == 1 and remote_docs[0].content_hash == article.content_hash:
+        return ArticleSyncPlan(
+            article=article,
+            state=SyncState.SKIPPED,
+            stale_documents=(),
+        )
+    return ArticleSyncPlan(
+        article=article,
+        state=SyncState.PENDING_UPDATE,
+        stale_documents=tuple(remote_docs),
+    )
 
 
 def sync_markdown_directory_to_store(
@@ -96,47 +136,149 @@ def sync_markdown_directory_to_store(
         chunking_policy.max_overlap_tokens,
     )
 
+    outcomes: list[ArticleSyncOutcome] = []
+    pending_plans: list[ArticleSyncPlan] = []
+
+    for article in articles:
+        remote_docs = existing_by_slug.get(article.slug, [])
+        plan = plan_article_sync(article, remote_docs)
+        if plan.state is SyncState.SKIPPED:
+            kept_chunks = remote_docs[0].estimated_chunks or article.estimated_chunks
+            outcomes.append(
+                ArticleSyncOutcome(
+                    state=SyncState.SKIPPED,
+                    slug=article.slug,
+                    chunks=kept_chunks,
+                )
+            )
+        else:
+            pending_plans.append(plan)
+
+    outcomes.extend(
+        execute_sync_plans(
+            backend=backend,
+            store_name=store.name,
+            plans=pending_plans,
+            chunking_policy=chunking_policy,
+            max_workers=max_workers,
+        )
+    )
+
+    final_snapshot = backend.get_store_snapshot(store.name)
+    return summarize_sync_outcomes(
+        store=final_snapshot,
+        total_local_files=len(articles),
+        outcomes=outcomes,
+    )
+
+
+def execute_sync_plans(
+    backend: VectorStoreBackend,
+    store_name: str,
+    plans: list[ArticleSyncPlan],
+    chunking_policy: ChunkingPolicy,
+    max_workers: int,
+) -> list[ArticleSyncOutcome]:
+    if not plans:
+        return []
+
+    worker_count = max(1, min(max_workers, len(plans)))
+    outcomes: list[ArticleSyncOutcome] = []
+
+    with ThreadPoolExecutor(max_workers=worker_count) as executor:
+        futures = [
+            executor.submit(
+                transition_article_sync,
+                backend,
+                store_name,
+                plan,
+                chunking_policy,
+            )
+            for plan in plans
+        ]
+        total = len(futures)
+        for completed, future in enumerate(as_completed(futures), start=1):
+            outcomes.append(future.result())
+            if completed % 25 == 0 or completed == total:
+                logger.info("Upload progress: %d/%d processed", completed, total)
+
+    return outcomes
+
+
+def transition_article_sync(
+    backend: VectorStoreBackend,
+    store_name: str,
+    plan: ArticleSyncPlan,
+    chunking_policy: ChunkingPolicy,
+) -> ArticleSyncOutcome:
+    match plan.state:
+        case SyncState.SKIPPED:
+            return ArticleSyncOutcome(
+                state=SyncState.SKIPPED,
+                slug=plan.article.slug,
+                chunks=plan.article.estimated_chunks,
+            )
+        case SyncState.PENDING_ADD:
+            target_state = SyncState.ADDED
+        case SyncState.PENDING_UPDATE:
+            target_state = SyncState.UPDATED
+        case _:
+            raise ValueError(f"Unsupported initial sync state: {plan.state}")
+
+    try:
+        backend.upload_article(
+            store_name=store_name,
+            article=plan.article,
+            chunking_policy=chunking_policy,
+        )
+        for stale_doc in plan.stale_documents:
+            backend.delete_document(stale_doc.name)
+        return ArticleSyncOutcome(
+            state=target_state,
+            slug=plan.article.slug,
+            chunks=plan.article.estimated_chunks,
+        )
+    except Exception as exc:
+        return ArticleSyncOutcome(
+            state=SyncState.FAILED,
+            slug=plan.article.slug,
+            chunks=0,
+            error_message=str(exc),
+        )
+
+
+def summarize_sync_outcomes(
+    store: StoreSnapshot,
+    total_local_files: int,
+    outcomes: list[ArticleSyncOutcome],
+) -> SyncSummary:
     added_count = 0
     updated_count = 0
     skipped_count = 0
     failed_count = 0
     embedded_chunks_count = 0
     total_store_chunks = 0
-    work_items: list[tuple[LocalMarkdownArticle, list[RemoteDocument], str]] = []
-
-    for article in articles:
-        remote_docs = existing_by_slug.get(article.slug, [])
-        if has_matching_single_document(remote_docs, article.content_hash):
-            skipped_count += 1
-            total_store_chunks += remote_docs[0].estimated_chunks or article.estimated_chunks
-            continue
-        action = "updated" if remote_docs else "added"
-        work_items.append((article, remote_docs, action))
-
-    outcomes = execute_upload_work_items(
-        backend=backend,
-        store_name=store.name,
-        work_items=work_items,
-        chunking_policy=chunking_policy,
-        max_workers=max_workers,
-    )
 
     for outcome in outcomes:
-        if outcome.action == "added":
-            added_count += 1
-            embedded_chunks_count += outcome.chunks
-            total_store_chunks += outcome.chunks
-        elif outcome.action == "updated":
-            updated_count += 1
-            embedded_chunks_count += outcome.chunks
-            total_store_chunks += outcome.chunks
-        else:
-            failed_count += 1
-            logger.error("Failed to upload %s: %s", outcome.slug, outcome.error_message)
+        match outcome.state:
+            case SyncState.ADDED:
+                added_count += 1
+                embedded_chunks_count += outcome.chunks
+                total_store_chunks += outcome.chunks
+            case SyncState.UPDATED:
+                updated_count += 1
+                embedded_chunks_count += outcome.chunks
+                total_store_chunks += outcome.chunks
+            case SyncState.SKIPPED:
+                skipped_count += 1
+                total_store_chunks += outcome.chunks
+            case SyncState.FAILED:
+                failed_count += 1
+                logger.error("Failed to upload %s: %s", outcome.slug, outcome.error_message)
+            case _:
+                raise ValueError(f"Unexpected terminal sync state: {outcome.state}")
 
-    final_snapshot = backend.get_store_snapshot(store.name)
     embedded_files_count = added_count + updated_count
-
     logger.info(
         "Sync complete: store=%s added=%d updated=%d skipped=%d failed=%d embedded_files=%d embedded_chunks=%d active_store_docs=%d total_estimated_chunks=%d",
         store.name,
@@ -146,95 +288,20 @@ def sync_markdown_directory_to_store(
         failed_count,
         embedded_files_count,
         embedded_chunks_count,
-        final_snapshot.active_documents_count,
+        store.active_documents_count,
         total_store_chunks,
     )
 
     return SyncSummary(
         store_name=store.name,
         store_display_name=store.display_name,
-        total_local_files=len(articles),
+        total_local_files=total_local_files,
         added_count=added_count,
         updated_count=updated_count,
         skipped_count=skipped_count,
         failed_count=failed_count,
         embedded_files_count=embedded_files_count,
         embedded_chunks_count=embedded_chunks_count,
-        total_store_documents=final_snapshot.active_documents_count,
+        total_store_documents=store.active_documents_count,
         total_store_chunks=total_store_chunks,
     )
-
-
-def has_matching_single_document(
-    remote_docs: list[RemoteDocument],
-    content_hash: str,
-) -> bool:
-    return len(remote_docs) == 1 and remote_docs[0].content_hash == content_hash
-
-
-def execute_upload_work_items(
-    backend: VectorStoreBackend,
-    store_name: str,
-    work_items: list[tuple[LocalMarkdownArticle, list[RemoteDocument], str]],
-    chunking_policy: ChunkingPolicy,
-    max_workers: int,
-) -> list[ArticleSyncOutcome]:
-    if not work_items:
-        return []
-
-    worker_count = max(1, min(max_workers, len(work_items)))
-    outcomes: list[ArticleSyncOutcome] = []
-
-    with ThreadPoolExecutor(max_workers=worker_count) as executor:
-        future_map = {
-            executor.submit(
-                sync_single_article,
-                backend,
-                store_name,
-                article,
-                remote_docs,
-                action,
-                chunking_policy,
-            ): article.slug
-            for article, remote_docs, action in work_items
-        }
-        completed = 0
-        total = len(work_items)
-        for future in as_completed(future_map):
-            outcome = future.result()
-            outcomes.append(outcome)
-            completed += 1
-            if completed % 25 == 0 or completed == total:
-                logger.info("Upload progress: %d/%d processed", completed, total)
-
-    return outcomes
-
-
-def sync_single_article(
-    backend: VectorStoreBackend,
-    store_name: str,
-    article: LocalMarkdownArticle,
-    existing_docs: list[RemoteDocument],
-    action: str,
-    chunking_policy: ChunkingPolicy,
-) -> ArticleSyncOutcome:
-    try:
-        backend.upload_article(
-            store_name=store_name,
-            article=article,
-            chunking_policy=chunking_policy,
-        )
-        for remote_doc in existing_docs:
-            backend.delete_document(remote_doc.name)
-        return ArticleSyncOutcome(
-            action=action,
-            slug=article.slug,
-            chunks=article.estimated_chunks,
-        )
-    except Exception as exc:
-        return ArticleSyncOutcome(
-            action="failed",
-            slug=article.slug,
-            chunks=0,
-            error_message=str(exc),
-        )

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import Enum
 import logging
 import time
 from typing import Callable, TypeVar
@@ -22,6 +23,18 @@ RETRYABLE_HTTP_CODES = frozenset({429, 500, 502, 503, 504})
 MAX_DISPLAY_NAME_LENGTH = 256
 
 ResultT = TypeVar("ResultT")
+
+
+class OperationState(Enum):
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    TIMED_OUT = "timed_out"
+
+
+class RetryAction(Enum):
+    RETRY = "retry"
+    ABORT = "abort"
 
 
 @dataclass(frozen=True)
@@ -118,11 +131,7 @@ class GeminiFileSearchStore:
                 config=upload_config,
             )
         )
-        completed_operation = self._wait_for_operation(operation)
-        if completed_operation.error:
-            raise RuntimeError(
-                f"Upload operation failed for {article.slug}: {completed_operation.error}"
-            )
+        completed_operation = self._poll_operation(operation, article.slug)
         if completed_operation.response and completed_operation.response.document_name:
             return completed_operation.response.document_name
         return ""
@@ -145,34 +154,50 @@ class GeminiFileSearchStore:
                 return store
         return None
 
-    def _wait_for_operation(
+    def _poll_operation(
         self,
         operation: types.UploadToFileSearchStoreOperation,
+        article_slug: str,
     ) -> types.UploadToFileSearchStoreOperation:
         deadline = time.monotonic() + self.operation_timeout_seconds
         current = operation
-        while not current.done:
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"Timed out waiting for operation {current.name}")
-            time.sleep(self.poll_interval_seconds)
-            current = self._with_retry(lambda: self.client.operations.get(current))
-        return current
+
+        while True:
+            state = classify_operation_state(current, time.monotonic(), deadline)
+            match state:
+                case OperationState.SUCCEEDED:
+                    return current
+                case OperationState.FAILED:
+                    raise RuntimeError(
+                        f"Upload operation failed for {article_slug}: {current.error}"
+                    )
+                case OperationState.TIMED_OUT:
+                    raise TimeoutError(
+                        f"Timed out waiting for operation {current.name}"
+                    )
+                case OperationState.RUNNING:
+                    time.sleep(self.poll_interval_seconds)
+                    current = self._with_retry(lambda: self.client.operations.get(current))
 
     def _with_retry(self, operation: Callable[[], ResultT]) -> ResultT:
-        for attempt in range(self.max_retries + 1):
+        attempt = 0
+        while True:
             try:
                 return operation()
             except errors.APIError as exc:
-                if not is_retryable_api_error(exc) or attempt == self.max_retries:
-                    raise
-                delay = DEFAULT_RETRY_BASE_SECONDS * (2**attempt)
-                logger.warning(
-                    "Transient Gemini API error (code=%s), retrying in %.1fs",
-                    exc.code,
-                    delay,
-                )
-                time.sleep(delay)
-        raise RuntimeError("Retry loop terminated unexpectedly")
+                action = decide_retry_action(exc, attempt, self.max_retries)
+                match action:
+                    case RetryAction.ABORT:
+                        raise
+                    case RetryAction.RETRY:
+                        delay = DEFAULT_RETRY_BASE_SECONDS * (2**attempt)
+                        logger.warning(
+                            "Transient Gemini API error (code=%s), retrying in %.1fs",
+                            exc.code,
+                            delay,
+                        )
+                        time.sleep(delay)
+                        attempt += 1
 
     def _parse_remote_document(
         self,
@@ -202,6 +227,30 @@ class GeminiFileSearchStore:
             failed_documents_count=int(store.failed_documents_count or 0),
             size_bytes=int(store.size_bytes or 0),
         )
+
+
+def classify_operation_state(
+    operation: types.UploadToFileSearchStoreOperation,
+    now_monotonic: float,
+    deadline_monotonic: float,
+) -> OperationState:
+    if operation.done:
+        if operation.error:
+            return OperationState.FAILED
+        return OperationState.SUCCEEDED
+    if now_monotonic >= deadline_monotonic:
+        return OperationState.TIMED_OUT
+    return OperationState.RUNNING
+
+
+def decide_retry_action(
+    exc: errors.APIError,
+    attempt: int,
+    max_retries: int,
+) -> RetryAction:
+    if exc.code in RETRYABLE_HTTP_CODES and attempt < max_retries:
+        return RetryAction.RETRY
+    return RetryAction.ABORT
 
 
 def build_document_display_name(article: LocalMarkdownArticle) -> str:
@@ -246,7 +295,3 @@ def extract_metadata_map(
         elif entry.numeric_value is not None:
             extracted[entry.key] = str(entry.numeric_value)
     return extracted
-
-
-def is_retryable_api_error(exc: errors.APIError) -> bool:
-    return exc.code in RETRYABLE_HTTP_CODES
