@@ -96,8 +96,11 @@ Articles are indexed in Gemini File Search using `white_space_config` with `max_
 
 Scheduled daily at `03:00 UTC` via GitHub Actions (`.github/workflows/daily-sync.yml`), which runs the unit tests, builds and executes the `Dockerfile`, logs `added` / `updated` / `skipped` counts, and uploads `daily-sync-report` (`last_run.json`):
 
-- [Daily Knowledge Sync Workflow & Run Logs](https://github.com/Fragile24/radiov2/actions/workflows/daily-sync.yml)
+- [Daily Knowledge Sync Workflow](https://github.com/Fragile24/radiov2/actions/workflows/daily-sync.yml)
+- [Latest Verified Run & Artifact](https://github.com/Fragile24/radiov2/actions/runs/49848790797)
 
 ## Assistant Demo
+
+Tested via `python ask_assistant.py` against the API-uploaded Gemini File Search Store using the verbatim system prompt (Google AI Studio's Playground UI does not expose a File Search Store selector):
 
 ![Assistant answering how to add a YouTube video with cited URL](assets/assistant-demo.jpg)
