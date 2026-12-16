@@ -538,7 +538,8 @@ def wrap_with_delimiters(text: str, delimiter: str) -> str:
             wrap_with_delimiters(line, delimiter) if line.strip() else line
             for line in core.split("\n")
         ]
-        return f"{leading}{'\n'.join(wrapped_lines)}{trailing}"
+        joined_lines = "\n".join(wrapped_lines)
+        return f"{leading}{joined_lines}{trailing}"
 
     return f"{leading}{delimiter}{core}{delimiter}{trailing}"
 
